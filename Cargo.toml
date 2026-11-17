@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/proto",
+    "crates/core",
+    "crates/server",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+# Exact pins. Bump deliberately and commit the regenerated Cargo.lock.
+[workspace.dependencies]
+# Internal crates. Members depend on these with `{ workspace = true }`.
+vault-proto = { path = "crates/proto" }
+vault-core = { path = "crates/core" }
+
+tauri = { version = "=2.12.6", default-features = true }
+tauri-build = { version = "=2.7.5" }
+serde_json = { version = "=1.0.154" }

@@ -1,0 +1,9 @@
+[package]
+name = "vault-core"
+description = "Vault Chat client core: identity, MLS groups, encrypted local store, safety numbers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
