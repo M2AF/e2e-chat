@@ -6,12 +6,16 @@
  * listed there under "Open questions" and are not modelled here.
  *
  * Rules this contract upholds:
- *  - The UI never receives keys, KeyPackages or ciphertext (AGENTS.md rule 5).
- *    DTOs carry plaintext only so it can be displayed. One narrow exception:
- *    the device-link QR image and `vaultlink:` text carry a single-use link
- *    secret (THREAT_MODEL.md, "Open questions").
+ *  - The UI never receives keys, KeyPackages, ciphertext or the device-link
+ *    secret (AGENTS.md rule 5). DTOs carry plaintext only so it can be
+ *    displayed. The device-link QR reaches the UI only as an opaque image URL
+ *    served by Rust, and the `vaultlink:` URI moves only between Rust and the
+ *    OS clipboard. This is the least-weakening option of PROTOCOL.md OQ-13,
+ *    which is a USER DECISION; if the user picks a paste box instead,
+ *    `JoinDeviceLinkRequest` gains a `linkUri` field.
  *  - Every command returns a Promise that rejects with a `VaultError`, and
- *    only with a `VaultError`.
+ *    only with a `VaultError`. The UI shows a fixed local string per error
+ *    `code` and never displays `message` (PROTOCOL.md §11).
  *  - Failures fail closed (rule 9). An undecryptable message is never handed
  *    to the UI. A `decryption_failed` event is emitted instead.
  *
@@ -19,8 +23,25 @@
  * `VaultApi`.
  */
 
-/** Bumped whenever this contract changes in a way that breaks adapters. */
+/**
+ * Bumped whenever this contract changes in a way that breaks adapters. Still 1:
+ * the step 0.5 changes landed before any adapter existed.
+ */
 export const CONTRACT_VERSION = 1 as const;
+
+/**
+ * Client-side limits the UI may check before calling a command (PROTOCOL.md
+ * §12). The Rust side enforces them again; these are for form validation only.
+ */
+export const LIMITS = {
+  MAX_TEXT_BYTES: 16 * 1024,
+  MAX_GROUP_TITLE_BYTES: 256,
+  MAX_DEVICE_LABEL_BYTES: 64,
+  USERNAME_MIN_LEN: 3,
+  USERNAME_MAX_LEN: 32,
+  SAFETY_NUMBER_DIGITS: 60,
+  LINK_CODE_DIGITS: 6,
+} as const;
 
 // ---------------------------------------------------------------------------
 // Primitive aliases
@@ -32,7 +53,11 @@ export type UserId = string;
 export type DeviceId = string;
 /** Local id of a chat (1:1 or group). Maps to one MLS group. */
 export type ChatId = string;
-/** Id of a message, the same on every member's device. */
+/**
+ * Id of a message. For text messages it is the same on every member's device.
+ * For system messages it is local to this device: two devices never share a
+ * system message id.
+ */
 export type MessageId = string;
 /** Id of an in-progress device-link session. */
 export type LinkId = string;
@@ -48,7 +73,10 @@ export interface AccountDto {
   readonly userId: UserId;
   readonly username: string;
   readonly deviceId: DeviceId;
+  /** This device's local label. Never sent to the server. */
   readonly deviceLabel: string;
+  /** Origin of the server this account lives on. */
+  readonly serverUrl: string;
 }
 
 export type SessionState =
@@ -56,7 +84,10 @@ export type SessionState =
   | { readonly status: "needs_server" }
   /** Server configured, no account on this device: show sign-up or link. */
   | { readonly status: "no_account"; readonly server: ServerConfigDto }
-  /** Account exists but the local store is locked. */
+  /**
+   * Account exists but the local store is locked. Account details live in the
+   * encrypted store, so none are available until unlock.
+   */
   | { readonly status: "locked" }
   | { readonly status: "unlocked"; readonly account: AccountDto };
 
@@ -82,10 +113,19 @@ export type LockState = "locked" | "unlocked";
 export interface ServerConfigDto {
   /** Origin of the one server this app talks to, e.g. "https://chat.example.org". */
   readonly url: string;
-  /** Wire version the server reported, or null if it hasn't been reached yet. */
+  /**
+   * Highest wire version both sides support, from `GET /v1/meta`, or null if
+   * the server hasn't been reached yet.
+   */
   readonly protocolVersion: number | null;
 }
 
+/**
+ * Allowed only in session states `needs_server` and `no_account` (before sign-up
+ * or linking); otherwise rejects with `ALREADY_SIGNED_UP`. The URL MUST use
+ * `https`. Any other scheme, `http://` included, rejects with
+ * `INVALID_INPUT { field: "url" }` in every build (PROTOCOL.md §2, OQ-5).
+ */
 export interface SetServerConfigRequest {
   readonly url: string;
 }
@@ -95,10 +135,11 @@ export interface SetServerConfigRequest {
 // ---------------------------------------------------------------------------
 
 /**
- * - `unverified`: identity key pinned on first use, safety number not compared.
+ * - `unverified`: identity key pinned, safety number not compared.
  * - `verified`: the user marked the current safety number as verified.
  * - `key_changed`: the identity key differs from the pinned one. Any
- *   previous verification has been cleared (AGENTS.md rule 8).
+ *   previous verification has been cleared (AGENTS.md rule 8). Sending to
+ *   chats with this contact is blocked until `acceptKeyChange`.
  */
 export type VerificationState = "unverified" | "verified" | "key_changed";
 
@@ -108,6 +149,12 @@ export interface ContactDto {
   readonly verification: VerificationState;
 }
 
+/**
+ * Looks a user up without pinning their identity key. Keys are pinned only
+ * when a chat with the user is created or joined, or their safety number is
+ * shown (PROTOCOL.md §3.3). For a user who isn't pinned yet, `verification`
+ * is `unverified`.
+ */
 export interface LookupUserRequest {
   readonly username: string;
 }
@@ -115,15 +162,19 @@ export interface LookupUserRequest {
 export interface SafetyNumberDto {
   readonly userId: UserId;
   readonly username: string;
-  /** 60 decimal digits, no separators. */
+  /**
+   * 60 decimal digits, no separators. While `verification` is `key_changed`,
+   * this is the number for the **new**, not yet accepted, key.
+   */
   readonly digits: string;
   /** The same digits split into 12 groups of 5, for display. */
   readonly groups: readonly string[];
   /**
-   * QR code rendered by the Rust side as a standalone SVG document. It
-   * encodes only hashes of public identity keys (PROTOCOL.md §10.1).
+   * QR code rendered by the Rust side, as a `data:image/png;base64,...` URL
+   * for an `<img>`. It encodes only hashes of public identity keys
+   * (PROTOCOL.md §10.1).
    */
-  readonly qrSvg: string;
+  readonly qrImageDataUrl: string;
   readonly verification: VerificationState;
   /** When the key change was detected, if `verification` is `key_changed`. */
   readonly keyChangedAt: TimestampMs | null;
@@ -137,8 +188,23 @@ export interface MarkVerifiedRequest {
   readonly userId: UserId;
   /**
    * The `digits` the user compared. If the key changed in the meantime, the
-   * command rejects with `KEY_CHANGED` and nothing is marked.
+   * command rejects with `KEY_CHANGED` and nothing is marked. This is a
+   * freshness guard, not a security control: verification rests on the user
+   * comparing the number out of band (PROTOCOL.md §10.2).
    */
+  readonly digits: string;
+}
+
+/**
+ * Accept a contact's changed identity key (PROTOCOL.md §10.3). Allowed only
+ * while the contact is `key_changed`. `digits` must be the current safety
+ * number for the new key (same freshness guard as `markVerified`), otherwise
+ * it rejects with `KEY_CHANGED` and nothing changes. The contact becomes
+ * `unverified`, never `verified`. Broken chats with the contact are then
+ * resynced in the background.
+ */
+export interface AcceptKeyChangeRequest {
+  readonly userId: UserId;
   readonly digits: string;
 }
 
@@ -151,6 +217,18 @@ export interface ClearVerifiedRequest {
 // ---------------------------------------------------------------------------
 
 export type ChatKind = "direct" | "group";
+
+/**
+ * Whether this device can use the chat (PROTOCOL.md §6.3, §6.7).
+ * - `active`: normal.
+ * - `resyncing`: a rejoin or recreate is in progress. Can't send.
+ * - `broken`: this device fell out of step with the group (failed commit,
+ *   queue overflow, cut off from delivery). Can't send. Offer `resyncChat`.
+ * - `left`: this account left the group. Read only.
+ * - `removed`: another member removed this account. Read only.
+ * History already on the device stays readable in every state.
+ */
+export type ChatState = "active" | "resyncing" | "broken" | "left" | "removed";
 
 export interface MessagePreviewDto {
   readonly messageId: MessageId;
@@ -172,8 +250,12 @@ export interface ChatSummaryDto {
   readonly lastMessage: MessagePreviewDto | null;
   readonly unreadCount: number;
   readonly updatedAt: TimestampMs;
-  /** True while any member's identity key change is unreviewed. */
+  /**
+   * True while any member is `key_changed`. Sending rejects with `KEY_CHANGED`
+   * until that key is accepted (`acceptKeyChange`).
+   */
   readonly hasKeyChange: boolean;
+  readonly state: ChatState;
 }
 
 /**
@@ -181,7 +263,8 @@ export interface ChatSummaryDto {
  * - `sending`: queued locally or in flight.
  * - `sent`: the server accepted it (HTTP 202).
  * - `delivered` / `read`: encrypted receipts came back (PROTOCOL.md §6.1).
- *   How group receipts are aggregated is OQ-16.
+ *   One aggregated status per message. How group receipts are aggregated is
+ *   OQ-16 (USER DECISION); this type works for either rule.
  * - `failed`: not sent. Nothing was ever sent unencrypted.
  */
 export type OutgoingStatus = "sending" | "sent" | "delivered" | "read" | "failed";
@@ -189,7 +272,10 @@ export type OutgoingStatus = "sending" | "sent" | "delivered" | "read" | "failed
 export interface MessageSenderDto {
   readonly userId: UserId;
   readonly username: string;
+  /** Sent by this account, from any of its devices. */
   readonly fromSelf: boolean;
+  /** Sent by this very device. Implies `fromSelf`. */
+  readonly fromThisDevice: boolean;
 }
 
 export interface TextMessageDto {
@@ -203,6 +289,8 @@ export interface TextMessageDto {
   readonly receivedAt: TimestampMs | null;
   /** Set for messages from this account, null for incoming ones. */
   readonly status: OutgoingStatus | null;
+  /** Why sending failed. Set only when `status` is `failed`. */
+  readonly failureCode: VaultErrorCode | null;
 }
 
 export type SystemEventDto =
@@ -217,11 +305,21 @@ export type SystemEventDto =
       readonly by: MessageSenderDto;
       readonly member: ContactDto;
     }
+  /** A member left the group themselves (PROTOCOL.md §6.3). */
+  | { readonly kind: "member_left"; readonly member: ContactDto }
   | { readonly kind: "key_changed"; readonly contact: ContactDto }
-  | { readonly kind: "decryption_failed"; readonly reason: DecryptFailureReason };
+  /** The user accepted a contact's new key. The contact is now `unverified`. */
+  | { readonly kind: "key_change_accepted"; readonly contact: ContactDto }
+  | { readonly kind: "decryption_failed"; readonly reason: DecryptFailureReason }
+  /**
+   * This device rejoined or recreated the chat (PROTOCOL.md §6.7). Messages
+   * sent while it was out of step may be missing.
+   */
+  | { readonly kind: "chat_resynced"; readonly mode: ResyncMode };
 
 export interface SystemMessageDto {
   readonly type: "system";
+  /** Local to this device (see `MessageId`). */
   readonly messageId: MessageId;
   readonly chatId: ChatId;
   readonly event: SystemEventDto;
@@ -230,11 +328,21 @@ export interface SystemMessageDto {
 
 export type MessageDto = TextMessageDto | SystemMessageDto;
 
+/**
+ * Position in a chat's history. Messages are ordered by `sentAt`, then by
+ * `messageId`, so the cursor stays stable when two messages share a time.
+ * For system messages, `sentAt` is their `at`.
+ */
+export interface MessageCursor {
+  readonly sentAt: TimestampMs;
+  readonly messageId: MessageId;
+}
+
 export interface MessagePageDto {
   /** Oldest first. */
   readonly messages: readonly MessageDto[];
   /** Pass as `before` to load older messages, or null if this is the start of the chat. */
-  readonly nextBefore: MessageId | null;
+  readonly nextBefore: MessageCursor | null;
 }
 
 export interface OpenChatRequest {
@@ -250,13 +358,19 @@ export interface OpenChatResult {
 
 export interface ListMessagesRequest {
   readonly chatId: ChatId;
-  readonly before: MessageId;
+  /** Load messages strictly older than this, or the newest page if null. */
+  readonly before: MessageCursor | null;
+  /** Page size. The Rust side caps it. */
   readonly limit: number;
 }
 
+/**
+ * Rejects with `KEY_CHANGED` while the chat has an unaccepted key change, and
+ * with `CHAT_BROKEN` unless the chat's state is `active`.
+ */
 export interface SendMessageRequest {
   readonly chatId: ChatId;
-  /** UTF-8 text, at most MAX_TEXT_BYTES (PROTOCOL.md §12). */
+  /** UTF-8 text, at most `LIMITS.MAX_TEXT_BYTES` (PROTOCOL.md §12). */
   readonly text: string;
 }
 
@@ -276,6 +390,21 @@ export interface CreateGroupRequest {
   readonly usernames: readonly string[];
 }
 
+/**
+ * - `rejoin`: ask another member's device to re-add this device (needs a
+ *   healthy group).
+ * - `recreate`: start a new MLS group with the same members, shown in place of
+ *   this chat. Re-adds every member. The UI must get the user's confirmation
+ *   first. Offered once a rejoin has had no answer for REJOIN_TIMEOUT.
+ */
+export type ResyncMode = "rejoin" | "recreate";
+
+/** Repair a `broken` chat (PROTOCOL.md §6.7). The chat moves to `resyncing`. */
+export interface ResyncChatRequest {
+  readonly chatId: ChatId;
+  readonly mode: ResyncMode;
+}
+
 // ---------------------------------------------------------------------------
 // Group membership
 // ---------------------------------------------------------------------------
@@ -285,6 +414,11 @@ export interface GroupMemberDto {
   readonly isSelf: boolean;
   /** How many devices (MLS leaves) this member has in the group. */
   readonly deviceCount: number;
+  /**
+   * How many of those devices haven't updated their keys for
+   * MLS_STALE_LEAF_AGE (PROTOCOL.md §6.3). Shown as a warning only.
+   */
+  readonly staleDeviceCount: number;
 }
 
 export interface GroupInfoDto {
@@ -304,9 +438,19 @@ export interface AddMembersRequest {
   readonly usernames: readonly string[];
 }
 
+/** Removes every device of that user. Who may do this is OQ-11 (USER DECISION). */
 export interface RemoveMemberRequest {
   readonly chatId: ChatId;
   readonly userId: UserId;
+}
+
+/**
+ * Leave a group from all of this account's devices (PROTOCOL.md §6.3). The
+ * chat becomes `left` at once; another member commits the removal later.
+ * Whether the UI offers this in v1 is OQ-12.
+ */
+export interface LeaveGroupRequest {
+  readonly chatId: ChatId;
 }
 
 // ---------------------------------------------------------------------------
@@ -315,7 +459,12 @@ export interface RemoveMemberRequest {
 
 export interface DeviceDto {
   readonly deviceId: DeviceId;
-  /** Local label. How labels sync between devices is OQ-7. */
+  /**
+   * Local label, kept only on this device. Always set for the current device
+   * (it equals `AccountDto.deviceLabel`). Null for another device until the
+   * user names it here with `renameDevice`, or the label arrives at link time.
+   * Syncing labels between devices is OQ-7.
+   */
   readonly label: string | null;
   readonly isCurrent: boolean;
   readonly addedAt: TimestampMs;
@@ -325,20 +474,40 @@ export interface RevokeDeviceRequest {
   readonly deviceId: DeviceId;
 }
 
-/** On the existing device: what to show the new device. */
+/** Sets a local label. Never sent to the server. At most `LIMITS.MAX_DEVICE_LABEL_BYTES`. */
+export interface RenameDeviceRequest {
+  readonly deviceId: DeviceId;
+  readonly label: string;
+}
+
+/**
+ * On the existing device: what to show the new device. Carries no link
+ * secret. How the link reaches the new device is OQ-13 (USER DECISION).
+ */
 export interface DeviceLinkOfferDto {
   readonly linkId: LinkId;
-  /** QR code of the `vaultlink:` URI, rendered by the Rust side as SVG. */
-  readonly qrSvg: string;
-  /** The same URI as text, for pasting when there's no camera (OQ-13). */
-  readonly linkUri: string;
+  /**
+   * URL of the QR image, served by the Rust side. Use it only as an `<img>`
+   * `src`. The string is an opaque handle and holds no part of the link, and
+   * the image is cross-origin to the page, so script can't read its pixels.
+   */
+  readonly qrImageUrl: string;
   readonly expiresAt: TimestampMs;
 }
 
-/** On the new device. */
+/** Existing device: Rust copies the `vaultlink:` URI to the OS clipboard. */
+export interface CopyDeviceLinkRequest {
+  readonly linkId: LinkId;
+}
+
+/**
+ * On the new device, instead of `signUp`. Rust reads the `vaultlink:` URI from
+ * the OS clipboard, then clears it. The URI never passes through the UI.
+ * Rejects with `LINK_INVALID` if the clipboard holds no valid link, or the
+ * link names a server other than the configured one.
+ */
 export interface JoinDeviceLinkRequest {
-  /** The `vaultlink:` URI, scanned or pasted. */
-  readonly linkUri: string;
+  /** Local label for this device. Never sent to the server. */
   readonly deviceLabel: string;
 }
 
@@ -356,8 +525,15 @@ export type DeviceLinkStage =
 export interface DeviceLinkStatusDto {
   readonly linkId: LinkId;
   readonly stage: DeviceLinkStage;
-  /** LINK_CODE_DIGITS decimal digits. Set only at stage `compare_code`. */
+  /** `LIMITS.LINK_CODE_DIGITS` decimal digits. Set only at stage `compare_code`. */
   readonly code: string | null;
+  /**
+   * Existing device, stages `adding_to_chats` and `completed`: chats the new
+   * device hasn't been added to yet. Each chat is added separately and retried
+   * in the background, so a link can complete with some still pending
+   * (PROTOCOL.md §9.1). Empty on the new device.
+   */
+  readonly pendingChatIds: readonly ChatId[];
 }
 
 export interface ConfirmDeviceLinkRequest {
@@ -392,7 +568,22 @@ export type SyncState =
   | { readonly status: "offline"; readonly retryAt: TimestampMs | null }
   | { readonly status: "connecting" }
   | { readonly status: "syncing"; readonly pending: number }
-  | { readonly status: "up_to_date"; readonly at: TimestampMs };
+  | { readonly status: "up_to_date"; readonly at: TimestampMs }
+  /** Sync stopped on an error the core can't retry past by itself, e.g. `AUTH_FAILED`. */
+  | {
+      readonly status: "error";
+      readonly code: VaultErrorCode;
+      readonly retryAt: TimestampMs | null;
+    };
+
+/** What this build speaks. */
+export interface VersionInfoDto {
+  /** Equals `CONTRACT_VERSION` in the Rust build, so a mismatched UI can be detected. */
+  readonly contractVersion: number;
+  /** `PROTO_VERSION` the core speaks (PROTOCOL.md §2). */
+  readonly protocolVersion: number;
+  readonly appVersion: string;
+}
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -410,7 +601,10 @@ export type DecryptFailureReason =
 
 interface ErrorBase<C extends string> {
   readonly code: C;
-  /** Safe English text for display or logs. Never contains secrets. */
+  /**
+   * English text for local logs only. Never contains secrets. The UI never
+   * displays it; it shows a fixed local string per `code` (PROTOCOL.md §11).
+   */
   readonly message: string;
 }
 
@@ -425,6 +619,8 @@ export type VaultError =
   | (ErrorBase<"USER_NOT_FOUND"> & { readonly username: string })
   | (ErrorBase<"CHAT_NOT_FOUND"> & { readonly chatId: ChatId })
   | (ErrorBase<"NOT_A_MEMBER"> & { readonly chatId: ChatId })
+  /** The chat isn't `active` (broken, resyncing, left or removed). See `resyncChat`. */
+  | (ErrorBase<"CHAT_BROKEN"> & { readonly chatId: ChatId; readonly state: ChatState })
   | (ErrorBase<"NO_KEY_PACKAGES"> & { readonly userId: UserId })
   /** The epoch kept moving and the core gave up after COMMIT_MAX_RETRIES. */
   | (ErrorBase<"STALE_EPOCH"> & { readonly chatId: ChatId })
@@ -434,8 +630,14 @@ export type VaultError =
       readonly chatId: ChatId | null;
       readonly reason: DecryptFailureReason;
     })
-  /** A device list, signature or KeyPackage failed validation. Fail closed. */
-  | (ErrorBase<"VERIFICATION_FAILED">)
+  /**
+   * A device list, signature or KeyPackage failed validation. Fail closed.
+   * Names the user it belongs to when there is one.
+   */
+  | (ErrorBase<"VERIFICATION_FAILED"> & {
+      readonly userId: UserId | null;
+      readonly username: string | null;
+    })
   | (ErrorBase<"LINK_EXPIRED"> & { readonly linkId: LinkId | null })
   | (ErrorBase<"LINK_INVALID">)
   | (ErrorBase<"DEVICE_NOT_FOUND"> & { readonly deviceId: DeviceId })
@@ -443,6 +645,10 @@ export type VaultError =
   | (ErrorBase<"DEVICE_REVOKED">)
   | (ErrorBase<"PAYLOAD_TOO_LARGE"> & { readonly limitBytes: number })
   | (ErrorBase<"RATE_LIMITED"> & { readonly retryAfterMs: number })
+  /** The server refused this device's authentication after a fresh challenge. */
+  | (ErrorBase<"AUTH_FAILED">)
+  /** The server is reachable but overloaded or shutting down (HTTP 503). */
+  | (ErrorBase<"UNAVAILABLE">)
   | (ErrorBase<"SERVER_UNREACHABLE">)
   | (ErrorBase<"UNSUPPORTED_SERVER_VERSION"> & { readonly serverVersion: number | null })
   | (ErrorBase<"INTERNAL">);
@@ -460,6 +666,7 @@ export const VAULT_ERROR_CODES = [
   "USER_NOT_FOUND",
   "CHAT_NOT_FOUND",
   "NOT_A_MEMBER",
+  "CHAT_BROKEN",
   "NO_KEY_PACKAGES",
   "STALE_EPOCH",
   "KEY_CHANGED",
@@ -471,6 +678,8 @@ export const VAULT_ERROR_CODES = [
   "DEVICE_REVOKED",
   "PAYLOAD_TOO_LARGE",
   "RATE_LIMITED",
+  "AUTH_FAILED",
+  "UNAVAILABLE",
   "SERVER_UNREACHABLE",
   "UNSUPPORTED_SERVER_VERSION",
   "INTERNAL",
@@ -485,13 +694,21 @@ export const VAULT_ERROR_CODES = [
  * `VaultError`.
  */
 export interface VaultApi {
+  // Build info
+  getVersionInfo(): Promise<VersionInfoDto>;
+
   // Session and onboarding
   getSessionState(): Promise<SessionState>;
+  /** Asks the server (PROTOCOL.md §3.1). Rate-limited by the server. */
   checkUsername(username: string): Promise<UsernameAvailability>;
   /** Creates the identity key, MLS credential and KeyPackages on this device, then registers. */
   signUp(request: SignUpRequest): Promise<AccountDto>;
 
-  // Lock (how unlock authenticates is an open question in THREAT_MODEL.md §8)
+  /**
+   * Lock. How unlock authenticates is a USER DECISION (THREAT_MODEL.md §8).
+   * Until then, with the DB key in the OS keychain, `unlock` needs no user
+   * secret: lock is a privacy curtain, not an access control.
+   */
   lock(): Promise<LockState>;
   unlock(): Promise<LockState>;
 
@@ -512,19 +729,24 @@ export interface VaultApi {
   markRead(request: MarkReadRequest): Promise<void>;
   createDirectChat(request: CreateDirectChatRequest): Promise<ChatSummaryDto>;
   createGroup(request: CreateGroupRequest): Promise<ChatSummaryDto>;
+  /** Resolves once the repair has started. Progress arrives as `chat_updated` events. */
+  resyncChat(request: ResyncChatRequest): Promise<ChatSummaryDto>;
 
   // Group membership
   getGroupInfo(request: GroupInfoRequest): Promise<GroupInfoDto>;
   addMembers(request: AddMembersRequest): Promise<GroupInfoDto>;
   removeMember(request: RemoveMemberRequest): Promise<GroupInfoDto>;
+  leaveGroup(request: LeaveGroupRequest): Promise<ChatSummaryDto>;
 
   // Safety numbers
   getSafetyNumber(request: SafetyNumberRequest): Promise<SafetyNumberDto>;
   markVerified(request: MarkVerifiedRequest): Promise<SafetyNumberDto>;
   clearVerified(request: ClearVerifiedRequest): Promise<SafetyNumberDto>;
+  acceptKeyChange(request: AcceptKeyChangeRequest): Promise<SafetyNumberDto>;
 
   // Device linking: existing device
   startDeviceLink(): Promise<DeviceLinkOfferDto>;
+  copyDeviceLink(request: CopyDeviceLinkRequest): Promise<void>;
   confirmDeviceLink(request: ConfirmDeviceLinkRequest): Promise<DeviceLinkStatusDto>;
   // Device linking: new device (instead of signUp)
   joinDeviceLink(request: JoinDeviceLinkRequest): Promise<DeviceLinkStatusDto>;
@@ -533,6 +755,7 @@ export interface VaultApi {
 
   // Devices
   listDevices(): Promise<readonly DeviceDto[]>;
+  renameDevice(request: RenameDeviceRequest): Promise<readonly DeviceDto[]>;
   revokeDevice(request: RevokeDeviceRequest): Promise<readonly DeviceDto[]>;
 
   // Settings
@@ -547,6 +770,7 @@ export type VaultCommand = keyof VaultApi;
 
 /** Tauri command name for each `VaultApi` method. */
 export const VAULT_COMMANDS = {
+  getVersionInfo: "get_version_info",
   getSessionState: "get_session_state",
   checkUsername: "check_username",
   signUp: "sign_up",
@@ -563,17 +787,22 @@ export const VAULT_COMMANDS = {
   markRead: "mark_read",
   createDirectChat: "create_direct_chat",
   createGroup: "create_group",
+  resyncChat: "resync_chat",
   getGroupInfo: "get_group_info",
   addMembers: "add_members",
   removeMember: "remove_member",
+  leaveGroup: "leave_group",
   getSafetyNumber: "get_safety_number",
   markVerified: "mark_verified",
   clearVerified: "clear_verified",
+  acceptKeyChange: "accept_key_change",
   startDeviceLink: "start_device_link",
+  copyDeviceLink: "copy_device_link",
   confirmDeviceLink: "confirm_device_link",
   joinDeviceLink: "join_device_link",
   cancelDeviceLink: "cancel_device_link",
   listDevices: "list_devices",
+  renameDevice: "rename_device",
   revokeDevice: "revoke_device",
   getSettings: "get_settings",
   updateSettings: "update_settings",
@@ -612,9 +841,20 @@ export interface VaultEventMap {
   device_link_status: DeviceLinkStatusDto;
   /** A new device was linked to this account. */
   device_linked: { readonly device: DeviceDto };
-  /** Membership or title of a chat changed, or a chat was created by someone else. */
+  /**
+   * Membership, title or `state` of a chat changed (including this account
+   * being removed, or leaving), or a chat was created by someone else.
+   */
   chat_updated: { readonly chat: ChatSummaryDto };
   lock_state: { readonly state: LockState };
+  /**
+   * This device can no longer use its account. After `device_revoked` the core
+   * has wiped local keys and the session state is `no_account`. After
+   * `unsupported_server_version` the user must update the app.
+   */
+  session_invalidated: {
+    readonly reason: "device_revoked" | "unsupported_server_version";
+  };
 }
 
 export type VaultEventName = keyof VaultEventMap;
@@ -631,6 +871,7 @@ export const VAULT_EVENT_NAMES = [
   "device_linked",
   "chat_updated",
   "lock_state",
+  "session_invalidated",
 ] as const satisfies readonly VaultEventName[];
 
 /** Compile-time check that `VAULT_EVENT_NAMES` covers every event. */
